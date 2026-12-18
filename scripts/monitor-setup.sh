@@ -5,11 +5,13 @@
 #    ./monitor-setup.sh --verbose status
 # 2) Print valid modes for current wiring:
 #    ./monitor-setup.sh --verbose list
-# 3) Preview next change without applying:
+# 3) Preview automatic layout without applying:
+#    ./monitor-setup.sh --dry-run --verbose auto
+# 4) Preview next manual cycle change without applying:
 #    ./monitor-setup.sh --dry-run --verbose cycle
-# 4) Apply a specific mode explicitly:
+# 5) Apply a specific mode explicitly:
 #    ./monitor-setup.sh --verbose set dual
-# 5) Use saved xrandr snapshot for offline debugging:
+# 6) Use saved xrandr snapshot for offline debugging:
 #    MONITOR_XRANDR_QUERY_FILE=./monitor-debug.xrandr-query.txt ./monitor-setup.sh --dry-run status
 #
 # Mode toggles (edit at top, keep 1=enabled, 0=disabled):
@@ -28,6 +30,7 @@ ENABLE_EXTERNAL_ONLY="${ENABLE_EXTERNAL_ONLY:-1}"
 ENABLE_MIRRORED="${ENABLE_MIRRORED:-1}"
 ENABLE_DUAL="${ENABLE_DUAL:-1}"
 ENABLE_TRIPLE="${ENABLE_TRIPLE:-0}"
+AUTO_MULTI_MODE="${MONITOR_AUTO_MULTI_MODE:-dual}"
 
 # Runtime/state locations and optional overrides.
 STATE_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}/monitor-setup"
@@ -39,6 +42,7 @@ I3_MSG_BIN="${I3_MSG_BIN:-/usr/bin/i3-msg}"
 PREFERRED_LEFT="${MONITOR_PREFERRED_LEFT:-}"
 PREFERRED_RIGHT="${MONITOR_PREFERRED_RIGHT:-}"
 OVERRIDE_LAPTOP_OUTPUT="${MONITOR_LAPTOP_OUTPUT:-}"
+RESTART_I3_ENV="${MONITOR_RESTART_I3:-0}"
 
 USER_STATE_FILE=0
 if [[ -n "${MONITOR_STATE_FILE:-}" ]]; then
@@ -49,6 +53,7 @@ fi
 
 DRY_RUN=0
 VERBOSE=0
+RESTART_I3_OVERRIDE=""
 XRANDR_QUERY=""
 CONTEXT=""
 LAPTOP_OUTPUT=""
@@ -251,6 +256,34 @@ set_modes_for_context() {
   fi
 }
 
+# Deterministic mode choice for automatic hot-plug / resume.
+auto_mode_for_context() {
+  case "$CONTEXT" in
+    laptop_only)
+      printf '%s\n' "lcd-only"
+      ;;
+    single_external)
+      if is_mode_allowed "extended"; then
+        printf '%s\n' "extended"
+      else
+        printf '%s\n' "${CURRENT_MODES[0]}"
+      fi
+      ;;
+    multi_external)
+      if is_mode_allowed "$AUTO_MULTI_MODE"; then
+        printf '%s\n' "$AUTO_MULTI_MODE"
+      elif is_mode_allowed "dual"; then
+        printf '%s\n' "dual"
+      else
+        printf '%s\n' "${CURRENT_MODES[0]}"
+      fi
+      ;;
+    *)
+      fail "Unknown context: $CONTEXT"
+      ;;
+  esac
+}
+
 # State file format:
 # mode=<name> context=<name> ts=<epoch>
 state_read() {
@@ -311,8 +344,9 @@ is_mode_allowed() {
   return 1
 }
 
-# Resolve an output's active/preferred width from xrandr text.
-# Used to place right/laptop displays without hardcoded resolutions.
+# Resolve an output's target --auto width from xrandr text.
+# Prefers the +preferred mode line so transitions from mirrored/scaled modes
+# compute exact --pos offsets; falls back to first mode line or active header.
 output_width() {
   local out="$1"
   local width
@@ -321,18 +355,27 @@ output_width() {
       if (match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/)) {
         geom = substr($0, RSTART, RLENGTH)
         split(geom, parts, /x|\+/)
-        print parts[1]
-        exit
+        active_w = parts[1]
       }
       in_block = 1
       next
     }
-    in_block && $1 ~ /^[0-9]+x[0-9]+$/ {
-      split($1, parts, "x")
-      print parts[1]
-      exit
-    }
     in_block && /^[A-Za-z0-9.-]+ (connected|disconnected)/ { in_block = 0 }
+    in_block && $1 ~ /^[0-9]+x[0-9]+/ {
+      split($1, parts, /[^0-9]+/)
+      if (first_w == "") {
+        first_w = parts[1]
+      }
+      if ($0 ~ /\+/) {
+        pref_w = parts[1]
+        exit
+      }
+    }
+    END {
+      if (pref_w != "") print pref_w
+      else if (first_w != "") print first_w
+      else if (active_w != "") print active_w
+    }
   ' <<<"$XRANDR_QUERY")"
 
   if [[ -z "$width" ]]; then
@@ -341,12 +384,99 @@ output_width() {
   printf '%s\n' "$width"
 }
 
-# Build one xrandr command per mode and execute once.
-# Every mode explicitly turns off non-participating outputs for stability.
+# Return 0 if any output other than LAPTOP_OUTPUT currently holds an active CRTC.
+has_active_non_laptop_output() {
+  awk -v laptop="$LAPTOP_OUTPUT" '
+    /^[A-Za-z0-9.-]+ (connected|disconnected)/ {
+      if ($1 != laptop && match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/)) {
+        found = 1
+        exit
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<<"$XRANDR_QUERY"
+}
+
+# Wait until no non-laptop DRM connector reports "connected" in sysfs for two
+# consecutive polls. Returns 1 on timeout (MONITOR_SETTLE_TIMEOUT, default 30s).
+wait_for_drm_settle() {
+  local timeout="${MONITOR_SETTLE_TIMEOUT:-30}"
+  local waited=0 quiet=0 c st busy
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  while (( waited < timeout * 2 )); do
+    busy=0
+    for c in /sys/class/drm/card*-*; do
+      [[ -r "$c/status" ]] || continue
+      [[ "$c" == *"-${LAPTOP_OUTPUT}" ]] && continue
+      read -r st <"$c/status" 2>/dev/null || st=""
+      if [[ "$st" == "connected" ]]; then
+        busy=1
+        break
+      fi
+    done
+    if (( busy )); then
+      quiet=0
+    else
+      quiet=$((quiet + 1))
+      (( quiet >= 2 )) && return 0
+    fi
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
+# Return 0 if all listed outputs currently have an active CRTC in live xrandr.
+verify_outputs_active() {
+  local live_query
+  local target
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  live_query="$(xrandr --query 2>/dev/null)" || return 1
+  for target in "$@"; do
+    if ! awk -v out="$target" '
+      $1 == out && $2 == "connected" && match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) {
+        found = 1
+        exit
+      }
+      END { exit(found ? 0 : 1) }
+    ' <<<"$live_query"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Append --output <name> --off for every output in ALL_OUTPUTS not in keep list.
+append_off_outputs() {
+  local -n _cmd_ref="$1"
+  shift
+  local keep=("$@")
+  local out k skip
+  for out in "${ALL_OUTPUTS[@]}"; do
+    skip=0
+    for k in "${keep[@]}"; do
+      if [[ -n "$k" && "$out" == "$k" ]]; then
+        skip=1
+        break
+      fi
+    done
+    if [[ "$skip" -eq 0 ]]; then
+      _cmd_ref+=("--output" "$out" "--off")
+    fi
+  done
+}
+
+# Build and execute xrandr commands per mode.
+# Uses two-phase ordering when turning off eDP-1 or cleaning ghost MST CRTCs.
 xrandr_apply() {
   local mode="$1"
   local cmd=("xrandr")
-  local out
+  local phase2_cmd=("xrandr")
+  local w_ext
   local w_left
   local w_right
   local x_laptop
@@ -360,39 +490,67 @@ xrandr_apply() {
       if [[ -z "$LAPTOP_OUTPUT" ]]; then
         fail "No laptop panel detected for lcd-only."
       fi
-      cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$LAPTOP_OUTPUT" ]]; then
-          cmd+=("--output" "$out" "--off")
+      if has_active_non_laptop_output; then
+        # Phase 1: light up laptop panel immediately before tearing down dead MST CRTCs.
+        run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal
+        # Phase 2 (--off on dead MST ports) stalls i915/X for ~10s per output (~25s,
+        # keyboard frozen) whenever it disables a CRTC whose MST sink vanished. So it is
+        # NOT done on unplug. i3-dock-listener runs `clean-ghosts` when the dock is
+        # plugged back in, because stale ghost CRTCs block re-detection. Opt in to
+        # unplug-time cleanup with MONITOR_CLEAN_GHOSTS=1.
+        if [[ "${MONITOR_CLEAN_GHOSTS:-0}" != "1" ]]; then
+          log "leaving disconnected outputs untouched (cleaned by clean-ghosts on replug)"
+          return 0
         fi
-      done
+        if ! wait_for_drm_settle; then
+          log "DRM connectors still busy after timeout; skipping ghost cleanup"
+          return 0
+        fi
+        phase2_cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
+        append_off_outputs phase2_cmd "$LAPTOP_OUTPUT"
+        if [[ "${#phase2_cmd[@]}" -gt 1 ]]; then
+          run_cmd "${phase2_cmd[@]}" || log "warning: cleanup of inactive outputs returned non-zero"
+        fi
+        return 0
+      fi
+      cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
+      append_off_outputs cmd "$LAPTOP_OUTPUT"
       ;;
 
-    # One external + laptop side by side (external at x=0).
+    # One external + laptop side by side (external primary at x=0).
     extended)
       if [[ -z "$LAPTOP_OUTPUT" || -z "$SELECTED_EXTERNAL" ]]; then
         fail "extended requires one laptop and one external output."
       fi
-      cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--pos" "1920x0" "--rotate" "normal")
+      w_ext="$(output_width "$SELECTED_EXTERNAL")"
       cmd+=("--output" "$SELECTED_EXTERNAL" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$LAPTOP_OUTPUT" && "$out" != "$SELECTED_EXTERNAL" ]]; then
-          cmd+=("--output" "$out" "--off")
-        fi
-      done
+      cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--pos" "${w_ext}x0" "--rotate" "normal")
+      append_off_outputs cmd "$LAPTOP_OUTPUT" "$SELECTED_EXTERNAL"
       ;;
 
-    # External only, laptop panel off.
+    # External only, laptop panel off (two-phase: verify external active before hiding laptop).
     external-only)
       if [[ -z "$SELECTED_EXTERNAL" ]]; then
         fail "external-only requires at least one external output."
       fi
       cmd+=("--output" "$SELECTED_EXTERNAL" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$SELECTED_EXTERNAL" ]]; then
-          cmd+=("--output" "$out" "--off")
+      run_cmd "${cmd[@]}" || {
+        if [[ -n "$LAPTOP_OUTPUT" ]]; then
+          run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal || true
         fi
-      done
+        fail "Failed to enable external output $SELECTED_EXTERNAL."
+      }
+      if ! verify_outputs_active "$SELECTED_EXTERNAL"; then
+        if [[ -n "$LAPTOP_OUTPUT" ]]; then
+          run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal || true
+        fi
+        fail "External output $SELECTED_EXTERNAL did not activate; keeping laptop display on."
+      fi
+      append_off_outputs phase2_cmd "$SELECTED_EXTERNAL"
+      if [[ "${#phase2_cmd[@]}" -gt 1 ]]; then
+        run_cmd "${phase2_cmd[@]}"
+      fi
+      return 0
       ;;
 
     # External mirrors laptop panel.
@@ -402,14 +560,10 @@ xrandr_apply() {
       fi
       cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--pos" "0x0" "--rotate" "normal")
       cmd+=("--output" "$SELECTED_EXTERNAL" "--auto" "--primary" "--same-as" "$LAPTOP_OUTPUT")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$LAPTOP_OUTPUT" && "$out" != "$SELECTED_EXTERNAL" ]]; then
-          cmd+=("--output" "$out" "--off")
-        fi
-      done
+      append_off_outputs cmd "$LAPTOP_OUTPUT" "$SELECTED_EXTERNAL"
       ;;
 
-    # Two externals side by side, laptop panel off.
+    # Two externals side by side, laptop panel off (two-phase: verify externals before hiding laptop).
     dual)
       if [[ -z "$LEFT_EXTERNAL" || -z "$RIGHT_EXTERNAL" ]]; then
         fail "dual requires at least two external outputs."
@@ -417,11 +571,23 @@ xrandr_apply() {
       w_left="$(output_width "$LEFT_EXTERNAL")"
       cmd+=("--output" "$LEFT_EXTERNAL" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
       cmd+=("--output" "$RIGHT_EXTERNAL" "--auto" "--pos" "${w_left}x0" "--rotate" "normal")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$LEFT_EXTERNAL" && "$out" != "$RIGHT_EXTERNAL" ]]; then
-          cmd+=("--output" "$out" "--off")
+      run_cmd "${cmd[@]}" || {
+        if [[ -n "$LAPTOP_OUTPUT" ]]; then
+          run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal || true
         fi
-      done
+        fail "Failed to enable dual external outputs ($LEFT_EXTERNAL, $RIGHT_EXTERNAL)."
+      }
+      if ! verify_outputs_active "$LEFT_EXTERNAL" "$RIGHT_EXTERNAL"; then
+        if [[ -n "$LAPTOP_OUTPUT" ]]; then
+          run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal || true
+        fi
+        fail "Dual outputs did not both activate; keeping laptop display on."
+      fi
+      append_off_outputs phase2_cmd "$LEFT_EXTERNAL" "$RIGHT_EXTERNAL"
+      if [[ "${#phase2_cmd[@]}" -gt 1 ]]; then
+        run_cmd "${phase2_cmd[@]}"
+      fi
+      return 0
       ;;
 
     # Two externals + laptop (laptop to the far right).
@@ -435,11 +601,7 @@ xrandr_apply() {
       cmd+=("--output" "$LEFT_EXTERNAL" "--auto" "--primary" "--pos" "0x0" "--rotate" "normal")
       cmd+=("--output" "$RIGHT_EXTERNAL" "--auto" "--pos" "${w_left}x0" "--rotate" "normal")
       cmd+=("--output" "$LAPTOP_OUTPUT" "--auto" "--pos" "${x_laptop}x0" "--rotate" "normal")
-      for out in "${ALL_OUTPUTS[@]}"; do
-        if [[ "$out" != "$LEFT_EXTERNAL" && "$out" != "$RIGHT_EXTERNAL" && "$out" != "$LAPTOP_OUTPUT" ]]; then
-          cmd+=("--output" "$out" "--off")
-        fi
-      done
+      append_off_outputs cmd "$LEFT_EXTERNAL" "$RIGHT_EXTERNAL" "$LAPTOP_OUTPUT"
       ;;
 
     *)
@@ -450,21 +612,90 @@ xrandr_apply() {
   run_cmd "${cmd[@]}"
 }
 
-# Post-success hooks: i3 restart and wallpaper refresh.
+# Turn off disconnected outputs that still hold an active CRTC (stale MST ghosts).
+clean_ghost_outputs() {
+  local ghosts=() out
+  while read -r out; do
+    [[ -n "$out" ]] && ghosts+=("$out")
+  done < <(awk '/^[A-Za-z0-9.-]+ disconnected/ && match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) {print $1}' <<<"$XRANDR_QUERY")
+  if [[ "${#ghosts[@]}" -eq 0 ]]; then
+    log "no ghost outputs to clean"
+    return 0
+  fi
+  local cmd=(xrandr)
+  for out in "${ghosts[@]}"; do
+    cmd+=(--output "$out" --off)
+  done
+  run_cmd "${cmd[@]}"
+}
+
+# Resume recovery: wake the laptop panel, then turn off EVERY non-laptop output that
+# holds a CRTC (connected or ghost). After suspend with stale ghosts, i915 restores dead
+# MST streams ("failed to allocate vcpi"/ACT timeouts) and the dock stays black while
+# xrandr still looks healthy; `auto` is run afterwards to re-enable the dock cleanly.
+reset_externals() {
+  local outs=() out
+  if [[ -n "$LAPTOP_OUTPUT" ]]; then
+    run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal
+  fi
+  while read -r out; do
+    [[ -n "$out" ]] && outs+=("$out")
+  done < <(awk -v laptop="$LAPTOP_OUTPUT" '/^[A-Za-z0-9.-]+ (connected|disconnected)/ && $1 != laptop && match($0, /[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) {print $1}' <<<"$XRANDR_QUERY")
+  if [[ "${#outs[@]}" -eq 0 ]]; then
+    log "no active external outputs to reset"
+    return 0
+  fi
+  local cmd=(xrandr)
+  for out in "${outs[@]}"; do
+    cmd+=(--output "$out" --off)
+  done
+  run_cmd "${cmd[@]}"
+}
+
+# Wake laptop panel immediately without touching MST outputs (used on fast Type-C unplug).
+wake_laptop_only() {
+  if [[ -z "$LAPTOP_OUTPUT" ]]; then
+    fail "No laptop panel detected for wake-lcd."
+  fi
+  run_cmd xrandr --output "$LAPTOP_OUTPUT" --auto --primary --pos 0x0 --rotate normal
+  refresh_wallpaper
+}
+
+refresh_wallpaper() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return
+  fi
+  if command -v feh >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    feh --bg-scale --randomize $WALLPAPER_GLOB >/dev/null 2>&1 || true
+  fi
+}
+
+should_restart_i3() {
+  if [[ "$RESTART_I3_OVERRIDE" == "1" ]]; then
+    return 0
+  fi
+  if [[ "$RESTART_I3_OVERRIDE" == "0" ]]; then
+    return 1
+  fi
+  if [[ "$CMD" == "auto" || "$CMD" == "wake-lcd" || "$CMD" == "clean-ghosts" || "$CMD" == "reset-externals" ]]; then
+    return 1
+  fi
+  [[ "$RESTART_I3_ENV" == "1" ]]
+}
+
+# Post-success hooks: optional i3 restart and wallpaper refresh.
 # These are skipped during --dry-run.
 post_apply() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     return
   fi
 
-  if [[ -x "$I3_MSG_BIN" ]]; then
+  if should_restart_i3 && [[ -x "$I3_MSG_BIN" ]]; then
     "$I3_MSG_BIN" restart >/dev/null 2>&1 || true
   fi
 
-  if command -v feh >/dev/null 2>&1; then
-    # shellcheck disable=SC2086
-    feh --bg-scale --randomize $WALLPAPER_GLOB >/dev/null 2>&1 || true
-  fi
+  refresh_wallpaper
 }
 
 # Status/list helpers for quick inspection.
@@ -473,6 +704,7 @@ print_status() {
   printf 'context: %s\n' "$CONTEXT"
   printf 'laptop: %s\n' "${LAPTOP_OUTPUT:-none}"
   printf 'connected_externals: %s\n' "${CONNECTED_EXTERNALS[*]:-none}"
+  printf 'auto_mode: %s\n' "$(auto_mode_for_context)"
   printf 'state_file: %s\n' "$MONITOR_STATE_FILE"
   printf 'saved_mode: %s\n' "${SAVED_MODE:-none}"
   printf 'saved_context: %s\n' "${SAVED_CONTEXT:-none}"
@@ -512,10 +744,14 @@ choose_mode_interactive() {
 
 usage() {
   cat <<'USAGE'
-Usage: monitor-setup.sh [--dry-run] [--verbose] [command]
+Usage: monitor-setup.sh [--dry-run] [--verbose] [--no-restart|--restart-i3] [command]
 
 Commands:
   cycle            Cycle to next mode for current context (default).
+  auto             Apply deterministic preferred mode for current context.
+  wake-lcd         Immediately re-enable laptop panel without turning off other outputs.
+  reset-externals  Wake laptop panel, then turn off all active external outputs (resume recovery).
+  clean-ghosts     Turn off disconnected outputs still holding a CRTC (may stall ~10s each).
   set <mode>       Apply a specific mode for current context.
   choose           Pick mode via rofi/dmenu.
   list             List valid modes for current context.
@@ -540,7 +776,15 @@ parse_args() {
         VERBOSE=1
         shift
         ;;
-      cycle|list|status|choose|help)
+      --no-restart)
+        RESTART_I3_OVERRIDE="0"
+        shift
+        ;;
+      --restart-i3)
+        RESTART_I3_OVERRIDE="1"
+        shift
+        ;;
+      cycle|auto|wake-lcd|clean-ghosts|reset-externals|list|status|choose|help)
         CMD="$1"
         shift
         ;;
@@ -618,6 +862,21 @@ main() {
       ;;
     choose)
       choose_mode_interactive
+      ;;
+    wake-lcd)
+      wake_laptop_only
+      ;;
+    clean-ghosts)
+      clean_ghost_outputs
+      ;;
+    reset-externals)
+      reset_externals
+      ;;
+    auto)
+      TARGET_MODE="$(auto_mode_for_context)"
+      xrandr_apply "$TARGET_MODE"
+      state_write "$TARGET_MODE"
+      post_apply
       ;;
     set)
       if ! is_mode_allowed "$TARGET_MODE"; then

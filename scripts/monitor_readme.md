@@ -71,11 +71,15 @@ The script uses a lock file in the same directory to prevent race conditions.
 ## Commands
 
 ```bash
-./monitor-setup.sh [--dry-run] [--verbose] [command]
+./monitor-setup.sh [--dry-run] [--verbose] [--no-restart|--restart-i3] [command]
 ```
 
 Supported commands:
 - `cycle` (default): move to next mode in current context
+- `auto`: apply deterministic preferred mode for current context (`lcd-only`, `extended`, or `dual`/`triple`)
+- `wake-lcd`: immediately re-enable laptop panel without turning off other outputs
+- `reset-externals`: wake laptop panel, then turn off all active external outputs (resume recovery after sleeping with stale ghosts)
+- `clean-ghosts`: turn off disconnected outputs still holding a CRTC (stale MST ghosts; stalls X ~10s per output, run by `i3-dock-listener` on dock plug)
 - `set <mode>`: apply explicit mode if valid for context
 - `choose`: pick a mode via `rofi` or `dmenu`
 - `list`: print valid modes for current context
@@ -125,6 +129,8 @@ Optional overrides:
 - `MONITOR_XRANDR_QUERY_FILE`: read xrandr output from file (debug/testing)
 - `I3_MSG_BIN`: override i3-msg path
 - `WALLPAPER_GLOB`: wallpaper glob for `feh`
+- `MONITOR_AUTO_MULTI_MODE`: `dual` (default) or `triple` when running `auto` in `multi_external`
+- `MONITOR_RESTART_I3`: `0` (default) or `1` to opt into `i3-msg restart` after manual apply
 
 Examples:
 ```bash
@@ -148,8 +154,8 @@ ENABLE_TRIPLE=0 ./monitor-setup.sh --verbose list
 ## Post Apply Hooks
 
 After successful apply (not dry-run), script does:
-- `i3-msg restart` (if available)
 - `feh --bg-scale --randomize ...` (if available)
+- `i3-msg restart` only when `--restart-i3` or `MONITOR_RESTART_I3=1` is set (never during `auto` or `wake-lcd`)
 
 ## Troubleshooting
 
@@ -193,7 +199,8 @@ bindsym XF86Display exec --no-startup-id ~/cron/monitor-setup.sh
 bindsym $mod+p exec --no-startup-id ~/cron/monitor-setup.sh
 ```
 
-Optional chooser:
+Optional chooser and auto-repair:
 ```i3
 bindsym $mod+Shift+p exec --no-startup-id ~/cron/monitor-setup.sh choose
+bindsym $mod+Ctrl+p exec --no-startup-id ~/cron/monitor-setup.sh --no-restart auto
 ```

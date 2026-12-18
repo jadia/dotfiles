@@ -11,8 +11,5 @@ wall_dir = '/home/nitish/dotfiles/wallpapers/'
 delay = 5 #5 minutes.
 
 while True:
-	feh = subprocess.Popen(['feh', '--bg-scale', '--randomize', wall_dir])
+	subprocess.run(['feh', '--bg-scale', '--randomize', wall_dir], check=False)
 	time.sleep(delay * 60)
-
-	#be a nice guy.
-	feh.terminate()

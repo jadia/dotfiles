@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""In-session monitor hot-plug, dock-plug cleanup, and resume listener for i3 (X11)."""
+
+import argparse
+import fcntl
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import List, Tuple
+
+XRANDR_HEADER_RE = re.compile(r"^([A-Za-z0-9.-]+)\s+(connected|disconnected)\b(.*)$")
+GEOM_RE = re.compile(r"\b(\d+x\d+\+\d+\+\d+)\b")
+MODE_LINE_RE = re.compile(r"^\s+(\d+x\d+\S*)\s+(.*)$")
+
+DEFAULT_MONITOR_SCRIPT = "/home/nitish/cron/monitor-setup.sh"
+MAX_LOG_BYTES = 512 * 1024
+
+
+def runtime_dir() -> Path:
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    p = Path(base)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+    except OSError:
+        fallback = Path(f"/tmp/i3-dock-listener-{os.getuid()}")
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+class Logger:
+    def __init__(self, log_path: Path, verbose: bool = False):
+        self.log_path = log_path
+        self.verbose = verbose
+        self._lock = threading.Lock()
+
+    def info(self, msg: str) -> None:
+        line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+        with self._lock:
+            try:
+                if self.log_path.exists() and self.log_path.stat().st_size > MAX_LOG_BYTES:
+                    tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-MAX_LOG_BYTES // 2 :]
+                    self.log_path.write_text(tail, encoding="utf-8")
+                with self.log_path.open("a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+            if self.verbose:
+                print(line, file=sys.stderr, flush=True)
+
+
+def parse_xrandr(text: str) -> dict:
+    """Parse xrandr --query output into connected outputs, active CRTCs, and ghost CRTCs."""
+    outputs = {}
+    current = None
+    for line in text.splitlines():
+        m = XRANDR_HEADER_RE.match(line)
+        if m:
+            name, state, rest = m.groups()
+            geom_m = GEOM_RE.search(rest)
+            current = {
+                "name": name,
+                "connected": state == "connected",
+                "active": geom_m is not None,
+                "geom": geom_m.group(1) if geom_m else "",
+                "preferred": "",
+            }
+            outputs[name] = current
+            continue
+        if current and current["connected"] and not current["preferred"]:
+            mm = MODE_LINE_RE.match(line)
+            if mm and "+" in mm.group(2):
+                current["preferred"] = mm.group(1)
+
+    connected = [o for o in outputs.values() if o["connected"]]
+    disconnected_active = [o["name"] for o in outputs.values() if (not o["connected"]) and o["active"]]
+    active_connected = [o["name"] for o in connected if o["active"]]
+    laptop = next((o for o in connected if o["name"].startswith(("eDP-", "LVDS-"))), None)
+    externals = [o for o in connected if not laptop or o["name"] != laptop["name"]]
+
+    if not externals:
+        context = "laptop_only"
+    elif len(externals) == 1:
+        context = "single_external"
+    else:
+        context = "multi_external"
+
+    sig_parts = [f"{o['name']}:{o['preferred'] or 'auto'}" for o in connected]
+    return {
+        "outputs": outputs,
+        "connected_names": [o["name"] for o in connected],
+        "disconnected_active": disconnected_active,
+        "active_connected": active_connected,
+        "laptop_name": laptop["name"] if laptop else "",
+        "laptop_active": bool(laptop and laptop["active"]),
+        "context": context,
+        "topology_sig": "|".join(sig_parts),
+    }
+
+
+def read_monitor_state_context() -> str:
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    state_file = Path(os.environ.get("MONITOR_STATE_FILE", f"{base}/monitor-setup/state"))
+    if not state_file.is_file():
+        return ""
+    try:
+        raw = state_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    m = re.search(r"\bcontext=([^\s]+)", raw)
+    return m.group(1) if m else ""
+
+
+def should_reconcile(
+    parsed: dict,
+    last_sig: str,
+    reason: str,
+    saved_context: str,
+) -> Tuple[bool, str]:
+    """Decide whether to invoke monitor-setup.sh auto based on topology & health."""
+    if not parsed["connected_names"]:
+        return False, "no_connected_outputs"
+    # Ghost CRTCs are left alone on unplug (cleanup stalls X ~25s); they are
+    # cleaned when the dock is plugged back in (see fast_clean_ghosts).
+    if parsed["disconnected_active"] and not parsed["active_connected"]:
+        return True, f"ghost_disconnected_crtc({','.join(parsed['disconnected_active'])})"
+    if not parsed["active_connected"]:
+        return True, "no_active_connected_outputs"
+    if reason == "startup":
+        if saved_context == parsed["context"]:
+            return False, f"startup_preserve_saved_context({saved_context})"
+        return True, f"startup_context_mismatch(saved={saved_context or 'none'},cur={parsed['context']})"
+    if parsed["topology_sig"] != last_sig:
+        return True, f"topology_changed({last_sig} -> {parsed['topology_sig']})"
+    return False, "unchanged_and_healthy"
+
+
+def is_dock_usb_add(block_lines: List[str]) -> bool:
+    """True if a udev usb block is the dock's hub (Microchip 0424 / Dell 413c) being added."""
+    joined = "\n".join(block_lines)
+    if "ACTION=add" not in joined or "DEVTYPE=usb_device" not in joined:
+        return False
+    return bool(re.search(r"^PRODUCT=(424|413c)/", joined, re.M | re.I))
+
+
+class DockListener:
+    def __init__(self, args: argparse.Namespace, logger: Logger):
+        self.args = args
+        self.log = logger
+        self.stop_event = threading.Event()
+        self.reconcile_event = threading.Event()
+        self._reason_lock = threading.Lock()
+        self._pending_reason = "startup"
+        self._last_event_ts = 0.0
+        self._apply_lock = threading.Lock()
+        self._last_sig = ""
+        self._last_apply_ts = 0.0
+        self._last_clean_ts = -1e9
+        self._ghosts_at_sleep = False
+        self._procs: List[subprocess.Popen] = []
+
+    def query_xrandr(self) -> str:
+        if self.args.xrandr_file:
+            return Path(self.args.xrandr_file).read_text(encoding="utf-8")
+        return subprocess.check_output(["xrandr", "--query"], text=True, stderr=subprocess.STDOUT, timeout=10)
+
+    def run_monitor_cmd(self, subcmd: str) -> int:
+        cmd = [self.args.monitor_script, "--no-restart"]
+        if self.args.dry_run:
+            cmd.append("--dry-run")
+        if self.args.verbose:
+            cmd.append("--verbose")
+        cmd.append(subcmd)
+        self.log.info(f"exec: {' '.join(cmd)}")
+        env = os.environ.copy()
+        if self.args.xrandr_file:
+            env["MONITOR_XRANDR_QUERY_FILE"] = self.args.xrandr_file
+        proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=45)
+        if proc.stdout:
+            for line in proc.stdout.splitlines():
+                self.log.info(f"  {line}")
+        if proc.returncode != 0:
+            self.log.info(f"monitor-setup exited with code {proc.returncode}")
+        return proc.returncode
+
+    def _spawn(self, *a, **kw) -> subprocess.Popen:
+        proc = subprocess.Popen(*a, **kw)
+        self._procs.append(proc)
+        return proc
+
+    def _reap_children(self) -> None:
+        for proc in self._procs:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._procs.clear()
+
+    def trigger_reconcile(self, reason: str) -> None:
+        with self._reason_lock:
+            self._pending_reason = reason
+            self._last_event_ts = time.monotonic()
+        self.reconcile_event.set()
+
+    def fast_clean_ghosts(self) -> None:
+        """On dock plug: clear stale ghost CRTCs so DP gets re-detected (may stall X ~20s)."""
+        now = time.monotonic()
+        with self._reason_lock:
+            if now - self._last_clean_ts < 30.0:
+                return
+            self._last_clean_ts = now
+        # Let the dock's own DP detection finish; if it came up by itself there are no ghosts.
+        time.sleep(self.args.plug_settle)
+        with self._apply_lock:
+            try:
+                parsed = parse_xrandr(self.query_xrandr())
+            except Exception as e:
+                self.log.info(f"fast_clean_ghosts xrandr query failed: {e}")
+                return
+            if parsed["disconnected_active"]:
+                self._last_clean_ts = time.monotonic()
+                self.log.info(
+                    f"dock USB attached, ghost CRTCs still stale ({','.join(parsed['disconnected_active'])})"
+                    " -> running clean-ghosts (may stall ~10s per output)"
+                )
+                self.run_monitor_cmd("clean-ghosts")
+            else:
+                self.log.info("dock USB attached; no stale ghost CRTCs, nothing to clean")
+
+    def reconcile_once(self, reason: str) -> None:
+        with self._apply_lock:
+            try:
+                xr_text = self.query_xrandr()
+            except Exception as e:
+                self.log.info(f"reconcile({reason}) xrandr query failed: {e}")
+                return
+
+            parsed = parse_xrandr(xr_text)
+            if not self._last_sig and reason != "startup":
+                self._last_sig = parsed["topology_sig"]
+
+            saved_ctx = read_monitor_state_context()
+            do_apply, why = should_reconcile(parsed, self._last_sig, reason, saved_ctx)
+
+            if not do_apply:
+                self._last_sig = parsed["topology_sig"]
+                self.log.info(f"skip reconcile({reason}): {why}")
+                return
+
+            if reason == "i3_output" and (time.monotonic() - self._last_apply_ts) < self.args.cooldown:
+                if not parsed["disconnected_active"] and parsed["active_connected"]:
+                    self._last_sig = parsed["topology_sig"]
+                    self.log.info(f"cooldown skip({reason}): {why}")
+                    return
+
+            self.log.info(f"apply auto ({reason}): {why}")
+            rc = self.run_monitor_cmd("auto")
+            self._last_apply_ts = time.monotonic()
+            if rc == 0:
+                if self.args.dry_run:
+                    self._last_sig = parsed["topology_sig"]
+                else:
+                    try:
+                        after = parse_xrandr(self.query_xrandr())
+                        self._last_sig = after["topology_sig"]
+                    except Exception:
+                        self._last_sig = parsed["topology_sig"]
+
+    def watch_i3_outputs(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                proc = self._spawn(
+                    ["i3-msg", "-t", "subscribe", "-m", '["output"]'],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    if line.strip():
+                        self.trigger_reconcile("i3_output")
+                proc.wait(timeout=2)
+            except Exception as e:
+                self.log.info(f"i3 subscribe watcher error: {e}")
+            if not self.stop_event.is_set():
+                time.sleep(1.0)
+
+    def watch_usb_udev(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                proc = self._spawn(
+                    ["udevadm", "monitor", "--udev", "--property", "--subsystem-match=usb"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                block: List[str] = []
+                for line in proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    stripped = line.rstrip("\n")
+                    if stripped == "":
+                        if block and is_dock_usb_add(block):
+                            self.log.info("dock USB hub added")
+                            threading.Thread(target=self.fast_clean_ghosts, daemon=True).start()
+                        block = []
+                    else:
+                        block.append(stripped)
+                proc.wait(timeout=2)
+            except Exception as e:
+                self.log.info(f"usb udev watcher error: {e}")
+            if not self.stop_event.is_set():
+                time.sleep(2.0)
+
+    def note_sleep(self) -> None:
+        try:
+            parsed = parse_xrandr(self.query_xrandr())
+            self._ghosts_at_sleep = bool(parsed["disconnected_active"])
+        except Exception:
+            self._ghosts_at_sleep = False
+        self.log.info(f"going to sleep (stale ghost CRTCs: {self._ghosts_at_sleep})")
+
+    def resume_recover(self) -> None:
+        """Slept with stale ghost CRTCs and woke with the dock attached: i915 restores dead
+        MST streams and the dock stays black. Reset the externals and re-apply auto."""
+        if not self._ghosts_at_sleep:
+            return
+        time.sleep(self.args.plug_settle + 3.0)
+        with self._apply_lock:
+            if not self._ghosts_at_sleep:
+                return
+            self._ghosts_at_sleep = False
+            try:
+                parsed = parse_xrandr(self.query_xrandr())
+            except Exception as e:
+                self.log.info(f"resume_recover xrandr query failed: {e}")
+                return
+            externals = [n for n in parsed["connected_names"] if n != parsed["laptop_name"]]
+            if not externals:
+                self.log.info("resume: no dock attached, no recovery needed")
+                return
+            self.log.info(f"resume with dock attached after sleeping with ghosts ({','.join(externals)})"
+                          " -> reset-externals + auto (may stall ~10s per output)")
+            if self.run_monitor_cmd("reset-externals") == 0:
+                self.run_monitor_cmd("auto")
+        self.trigger_reconcile("recover")
+
+    def watch_logind_resume(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                proc = self._spawn(
+                    [
+                        "gdbus",
+                        "monitor",
+                        "--system",
+                        "--dest",
+                        "org.freedesktop.login1",
+                        "--object-path",
+                        "/org/freedesktop/login1",
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self.stop_event.is_set():
+                        break
+                    if "PrepareForSleep" in line and "true" in line.lower():
+                        self.note_sleep()
+                    elif "PrepareForSleep" in line and "false" in line.lower():
+                        self.trigger_reconcile("resume")
+                        threading.Thread(target=self.resume_recover, daemon=True).start()
+                proc.wait(timeout=2)
+            except Exception as e:
+                self.log.info(f"logind resume watcher error: {e}")
+            if not self.stop_event.is_set():
+                time.sleep(2.0)
+
+    def run_daemon(self) -> int:
+        self.log.info(f"i3-dock-listener starting (pid={os.getpid()}, debounce={self.args.debounce}s)")
+        # Initial startup reconcile after brief settle.
+        time.sleep(0.5)
+        self.reconcile_once("startup")
+
+        watchers = [
+            threading.Thread(target=self.watch_i3_outputs, daemon=True),
+            threading.Thread(target=self.watch_usb_udev, daemon=True),
+            threading.Thread(target=self.watch_logind_resume, daemon=True),
+        ]
+        for t in watchers:
+            t.start()
+
+        while not self.stop_event.is_set():
+            triggered = self.reconcile_event.wait(timeout=1.0)
+            if not triggered:
+                continue
+            # Debounce burst until events settle for self.args.debounce seconds.
+            while not self.stop_event.is_set():
+                with self._reason_lock:
+                    elapsed = time.monotonic() - self._last_event_ts
+                    reason = self._pending_reason
+                remaining = self.args.debounce - elapsed
+                if remaining <= 0:
+                    self.reconcile_event.clear()
+                    self.reconcile_once(reason)
+                    break
+                time.sleep(min(remaining, 0.25))
+
+        self._reap_children()
+        self.log.info("i3-dock-listener stopping")
+        return 0
+
+
+def acquire_lock(lock_path: Path, pid_path: Path, replace: bool, logger: Logger):
+    lock_file = lock_path.open("a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not replace:
+            lock_file.close()
+            return None
+        old_pid = None
+        try:
+            old_pid = int(pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            pass
+        if old_pid and old_pid != os.getpid():
+            logger.info(f"replacing existing instance pid={old_pid}")
+            try:
+                os.kill(old_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.1)
+            else:
+                lock_file.close()
+                raise RuntimeError(f"Timed out waiting for existing listener pid={old_pid} to exit")
+        else:
+            lock_file.close()
+            raise RuntimeError("Another i3-dock-listener instance holds the lock")
+
+    pid_path.write_text(f"{os.getpid()}\n", encoding="utf-8")
+    return lock_file
+
+
+def print_status(pid_path: Path, log_path: Path) -> int:
+    pid_txt = "none"
+    alive = False
+    if pid_path.is_file():
+        pid_txt = pid_path.read_text(encoding="utf-8").strip() or "none"
+        if pid_txt.isdigit():
+            try:
+                os.kill(int(pid_txt), 0)
+                alive = True
+            except OSError:
+                alive = False
+    print(f"pid: {pid_txt} (running={alive})")
+    print(f"log_file: {log_path}")
+    print(f"saved_context: {read_monitor_state_context() or 'none'}")
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Automatic i3 monitor/dock hot-plug listener")
+    p.add_argument("--monitor-script", default=DEFAULT_MONITOR_SCRIPT)
+    p.add_argument("--debounce", type=float, default=1.5)
+    p.add_argument("--cooldown", type=float, default=2.5)
+    p.add_argument("--plug-settle", type=float, default=4.0, help="Seconds to wait after dock USB attach before cleaning ghost CRTCs")
+    p.add_argument("--xrandr-file", default="")
+    p.add_argument("--replace", action="store_true", help="Terminate existing listener instance before starting")
+    p.add_argument("--once", action="store_true", help="Run a single reconcile pass and exit")
+    p.add_argument("--status", action="store_true", help="Show listener status and exit")
+    p.add_argument("--dry-run", action="store_true", help="Pass --dry-run to monitor-setup.sh")
+    p.add_argument("--verbose", action="store_true", help="Log to stderr as well as log file")
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    rdir = runtime_dir()
+    log_path = rdir / "i3-dock-listener.log"
+    lock_path = rdir / "i3-dock-listener.lock"
+    pid_path = rdir / "i3-dock-listener.pid"
+    logger = Logger(log_path, verbose=args.verbose)
+
+    if args.status:
+        return print_status(pid_path, log_path)
+
+    listener = DockListener(args, logger)
+
+    if args.once:
+        listener.reconcile_once("startup")
+        return 0
+
+    lock_file = acquire_lock(lock_path, pid_path, replace=args.replace, logger=logger)
+    if lock_file is None:
+        logger.info("another i3-dock-listener instance is already running; exiting")
+        return 0
+
+    def handle_sig(_signum, _frame):
+        listener.stop_event.set()
+        listener.reconcile_event.set()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        return listener.run_daemon()
+    finally:
+        try:
+            if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path.unlink()
+        except OSError:
+            pass
+        lock_file.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
